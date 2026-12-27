@@ -1,445 +1,1068 @@
-//! drawing — Drawing canvas component (Pinta-style) for SigmaOS
+//! SigmaOS-drawing — Pinta-style drawing canvas engine.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Vector object model (honest scope — no raster pipeline): layers with
+//! visibility/opacity, shape objects (stroke/line/rect/ellipse/text),
+//! clone-based undo history, and SVG export. Inspired by Pinta's layer +
+//! tool model, implemented headless for CLI and embedding.
+//!
+//! Object model is vector-only: strokes are polylines, shapes are geometric
+//! primitives. `fill` is a filled primitive, not a raster flood fill.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+/// Errors raised by the drawing engine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawError {
+    /// I/O failure.
+    Io(String),
+    /// Invalid color string (must be `#rrggbb` or `#rgb`).
+    BadColor(String),
+    /// Invalid geometry (negative size, NaN coords).
+    BadGeometry(String),
+    /// Layer index out of range.
+    NoLayer(usize),
+    /// Nothing to undo.
+    NothingToUndo,
+    /// Canvas empty (no layers).
+    EmptyCanvas,
+}
+
+impl fmt::Display for DrawError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DrawError::Io(m) => write!(f, "io: {m}"),
+            DrawError::BadColor(c) => write!(f, "bad color: {c} (want #rrggbb)"),
+            DrawError::BadGeometry(m) => write!(f, "bad geometry: {m}"),
+            DrawError::NoLayer(i) => write!(f, "no layer {i}"),
+            DrawError::NothingToUndo => write!(f, "nothing to undo"),
+            DrawError::EmptyCanvas => write!(f, "canvas has no layers"),
+        }
+    }
+}
+
+impl std::error::Error for DrawError {}
+
+/// A color as `#rrggbb`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Color(pub String);
+
+impl Color {
+    /// Black.
+    pub fn black() -> Self {
+        Self("#000000".into())
+    }
+    /// White.
+    pub fn white() -> Self {
+        Self("#ffffff".into())
+    }
+    /// Parse and normalize `#rgb`/`#rrggbb` → `#rrggbb`.
+    pub fn parse(s: &str) -> Result<Self, DrawError> {
+        let t = s.trim();
+        let hex = t.strip_prefix('#').unwrap_or(t).to_lowercase();
+        let expanded = match hex.len() {
+            3 => hex.chars().map(|c| format!("{c}{c}")).collect::<String>(),
+            6 => hex,
+            _ => return Err(DrawError::BadColor(s.to_string())),
+        };
+        if !expanded.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(DrawError::BadColor(s.to_string()));
+        }
+        Ok(Self(format!("#{expanded}")))
+    }
+}
+
+/// 2D point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    /// X coordinate.
+    pub x: f64,
+    /// Y coordinate.
+    pub y: f64,
+}
+
+/// Axis-aligned rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Width (must be ≥ 0).
+    pub w: f64,
+    /// Height (must be ≥ 0).
+    pub h: f64,
+}
+
+impl Rect {
+    fn check(&self) -> Result<(), DrawError> {
+        if ![self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(DrawError::BadGeometry("non-finite coordinate".into()));
+        }
+        if self.w < 0.0 || self.h < 0.0 {
+            return Err(DrawError::BadGeometry("negative size".into()));
+        }
+        Ok(())
+    }
+}
+
+/// A drawable object on a layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Object {
+    /// Freehand polyline stroke.
+    Stroke {
+        /// Polyline points (≥2).
+        points: Vec<Point>,
+        /// Stroke color.
+        color: Color,
+        /// Stroke width in px.
+        width: f64,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// Straight line segment.
+    Line {
+        /// Start point.
+        from: Point,
+        /// End point.
+        to: Point,
+        /// Stroke color.
+        color: Color,
+        /// Stroke width in px.
+        width: f64,
+    },
+    /// Rectangle (filled or stroked).
+    Rect {
+        /// Bounds.
+        rect: Rect,
+        /// Optional fill color.
+        fill: Option<Color>,
+        /// Optional stroke color.
+        stroke: Option<Color>,
+        /// Stroke width when stroked.
+        width: f64,
+    },
+    /// Ellipse inscribed in bounds.
+    Ellipse {
+        /// Bounding rect.
+        rect: Rect,
+        /// Optional fill color.
+        fill: Option<Color>,
+        /// Optional stroke color.
+        stroke: Option<Color>,
+        /// Stroke width when stroked.
+        width: f64,
+    },
+    /// Text label.
+    Text {
+        /// Baseline origin.
+        at: Point,
+        /// Content.
+        content: String,
+        /// Font size px.
+        size: f64,
+        /// Color.
+        color: Color,
+    },
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+impl Object {
+    /// Rough bounding box for stats/hit-testing.
+    pub fn bounds(&self) -> Option<Rect> {
+        match self {
+            Object::Stroke { points, .. } => {
+                let xs: Vec<f64> = points.iter().map(|p| p.x).collect();
+                let ys: Vec<f64> = points.iter().map(|p| p.y).collect();
+                if xs.is_empty() {
+                    return None;
+                }
+                Some(Rect {
+                    x: xs.iter().cloned().fold(f64::INFINITY, f64::min),
+                    y: ys.iter().cloned().fold(f64::INFINITY, f64::min),
+                    w: xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                        - xs.iter().cloned().fold(f64::INFINITY, f64::min),
+                    h: ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                        - ys.iter().cloned().fold(f64::INFINITY, f64::min),
+                })
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
+            Object::Line { from, to, .. } => Some(Rect {
+                x: from.x.min(to.x),
+                y: from.y.min(to.y),
+                w: (from.x - to.x).abs(),
+                h: (from.y - to.y).abs(),
+            }),
+            Object::Rect { rect, .. } | Object::Ellipse { rect, .. } => Some(*rect),
+            Object::Text { at, .. } => Some(Rect {
+                x: at.x,
+                y: at.y,
+                w: 0.0,
+                h: 0.0,
+            }),
+        }
+    }
+}
+
+/// A canvas layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    /// Layer name.
+    pub name: String,
+    /// Whether the layer renders.
+    pub visible: bool,
+    /// Opacity 0.0–1.0.
+    pub opacity: f64,
+    /// Objects in draw order.
+    pub objects: Vec<Object>,
+}
+
+impl Layer {
+    /// New visible layer.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            visible: true,
+            opacity: 1.0,
+            objects: Vec::new(),
+        }
+    }
+}
+
+/// A drawing canvas.
+#[derive(Debug, Clone)]
+pub struct Canvas {
+    /// Width px.
+    pub width: u32,
+    /// Height px.
+    pub height: u32,
+    /// Layers bottom→top.
+    pub layers: Vec<Layer>,
+    /// Index of the active (edit) layer.
+    pub active: usize,
+    /// Undo stack (canvas snapshots before each mutation).
+    history: Vec<Canvas>,
+}
+
+impl Canvas {
+    /// New canvas with one "Background" layer.
+    pub fn new(width: u32, height: u32) -> Result<Self, DrawError> {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err(DrawError::BadGeometry(format!(
+                "bad size {width}x{height} (1..=16384)"
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            layers: vec![Layer::new("Background")],
+            active: 0,
+            history: Vec::new(),
+        })
+    }
+
+    /// Snapshot current state onto the undo stack.
+    fn checkpoint(&mut self) {
+        self.history.push(Self {
+            width: self.width,
+            height: self.height,
+            layers: self.layers.clone(),
+            active: self.active,
+            history: Vec::new(),
+        });
+    }
+
+    /// Undo the last mutation.
+    pub fn undo(&mut self) -> Result<(), DrawError> {
+        match self.history.pop() {
+            Some(prev) => {
+                self.width = prev.width;
+                self.height = prev.height;
+                self.layers = prev.layers;
+                self.active = prev.active;
+                Ok(())
+            }
+            None => Err(DrawError::NothingToUndo),
+        }
+    }
+
+    /// Remove the most recently added object (active layer, else last
+    /// non-empty layer). CLI-friendly undo that persists across invocations
+    /// since it mutates the document itself.
+    pub fn pop_last_object(&mut self) -> Result<Object, DrawError> {
+        // prefer active layer, else scan from top
+        let order: Vec<usize> = {
+            let mut v = vec![self.active];
+            v.extend((0..self.layers.len()).rev());
+            v
+        };
+        for idx in order {
+            if let Some(l) = self.layers.get_mut(idx) {
+                if let Some(o) = l.objects.pop() {
+                    return Ok(o);
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
+        Err(DrawError::BadGeometry("no objects to remove".into()))
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
+    /// Number of undoable steps.
+    pub fn undo_depth(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Active layer (mutable).
+    pub fn layer_mut(&mut self) -> Result<&mut Layer, DrawError> {
+        self.layers
+            .get_mut(self.active)
+            .ok_or(DrawError::NoLayer(self.active))
+    }
+
+    /// Active layer (immutable).
+    pub fn layer(&self) -> Result<&Layer, DrawError> {
+        self.layers
+            .get(self.active)
+            .ok_or(DrawError::NoLayer(self.active))
+    }
+
+    /// Add an object to the active layer (records undo).
+    pub fn add(&mut self, obj: Object) -> Result<(), DrawError> {
+        self.checkpoint();
+        self.layer_mut()?.objects.push(obj);
+        Ok(())
+    }
+
+    /// Add a new layer above all others and make it active.
+    pub fn add_layer(&mut self, name: impl Into<String>) -> Result<usize, DrawError> {
+        self.checkpoint();
+        self.layers.push(Layer::new(name));
+        self.active = self.layers.len() - 1;
+        Ok(self.active)
+    }
+
+    /// Remove a layer by index (cannot remove the last one).
+    pub fn remove_layer(&mut self, idx: usize) -> Result<(), DrawError> {
+        if self.layers.len() <= 1 {
+            return Err(DrawError::BadGeometry("cannot remove last layer".into()));
+        }
+        if idx >= self.layers.len() {
+            return Err(DrawError::NoLayer(idx));
+        }
+        self.checkpoint();
+        self.layers.remove(idx);
+        if self.active >= self.layers.len() {
+            self.active = self.layers.len() - 1;
+        }
+        Ok(())
+    }
+
+    /// Select the active layer.
+    pub fn select_layer(&mut self, idx: usize) -> Result<(), DrawError> {
+        if idx >= self.layers.len() {
+            return Err(DrawError::NoLayer(idx));
+        }
+        self.active = idx;
+        Ok(())
+    }
+
+    /// Set layer visibility.
+    pub fn set_visible(&mut self, idx: usize, visible: bool) -> Result<(), DrawError> {
+        let l = self.layers.get_mut(idx).ok_or(DrawError::NoLayer(idx))?;
+        l.visible = visible;
+        Ok(())
+    }
+
+    /// Clear all objects on a layer.
+    pub fn clear_layer(&mut self, idx: usize) -> Result<(), DrawError> {
+        self.checkpoint();
+        let l = self.layers.get_mut(idx).ok_or(DrawError::NoLayer(idx))?;
+        l.objects.clear();
+        Ok(())
+    }
+
+    /// Total object count across visible layers.
+    pub fn object_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| l.visible)
+            .map(|l| l.objects.len())
+            .sum()
+    }
+
+    /// Render to an SVG document string.
+    pub fn to_svg(&self) -> String {
+        let mut s = String::with_capacity(4096);
+        s.push_str(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
+            self.width, self.height, self.width, self.height
+        ));
+        s.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n");
+        for layer in &self.layers {
+            if !layer.visible {
+                continue;
+            }
+            s.push_str(&format!(
+                "<g id=\"layer-{}\" opacity=\"{}\">\n",
+                xml_escape(&layer.name),
+                layer.opacity
+            ));
+            for obj in &layer.objects {
+                render_object(&mut s, obj);
+            }
+            s.push_str("</g>\n");
+        }
+        s.push_str("</svg>\n");
+        s
+    }
+
+    /// Save canvas as SVG to `path`.
+    pub fn save_svg(&self, path: &Path) -> Result<(), DrawError> {
+        if self.layers.is_empty() {
+            return Err(DrawError::EmptyCanvas);
+        }
+        fs::write(path, self.to_svg())
+            .map_err(|e| DrawError::Io(format!("{}: {e}", path.display())))
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn num(v: f64) -> String {
+    // trim trailing zeros for compact SVG
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn render_object(s: &mut String, obj: &Object) {
+    match obj {
+        Object::Stroke {
+            points,
+            color,
+            width,
+        } => {
+            if points.len() < 2 {
+                return;
+            }
+            let d: Vec<String> = points
+                .iter()
+                .map(|p| format!("{} {}", num(p.x), num(p.y)))
+                .collect();
+            s.push_str(&format!(
+                "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n",
+                d.join(" "),
+                color.0,
+                num(*width)
+            ));
+        }
+        Object::Line {
+            from,
+            to,
+            color,
+            width,
+        } => {
+            s.push_str(&format!(
+                "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{}\"/>\n",
+                num(from.x),
+                num(from.y),
+                num(to.x),
+                num(to.y),
+                color.0,
+                num(*width)
+            ));
+        }
+        Object::Rect {
+            rect,
+            fill,
+            stroke,
+            width,
+        } => {
+            render_shape(s, "rect", rect, fill, stroke, *width);
+        }
+        Object::Ellipse {
+            rect,
+            fill,
+            stroke,
+            width,
+        } => {
+            render_shape(s, "ellipse", rect, fill, stroke, *width);
+        }
+        Object::Text {
+            at,
+            content,
+            size,
+            color,
+        } => {
+            s.push_str(&format!(
+                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{}\">{}</text>\n",
+                num(at.x),
+                num(at.y),
+                num(*size),
+                color.0,
+                xml_escape(content)
+            ));
+        }
+    }
+}
+
+fn render_shape(
+    s: &mut String,
+    tag: &str,
+    rect: &Rect,
+    fill: &Option<Color>,
+    stroke: &Option<Color>,
+    width: f64,
+) {
+    let (geo, extra) = if tag == "rect" {
+        (
+            format!(
+                "x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
+                num(rect.x),
+                num(rect.y),
+                num(rect.w),
+                num(rect.h)
+            ),
+            String::new(),
+        )
+    } else {
+        (
+            format!(
+                "cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"",
+                num(rect.x + rect.w / 2.0),
+                num(rect.y + rect.h / 2.0),
+                num(rect.w / 2.0),
+                num(rect.h / 2.0)
+            ),
+            String::new(),
+        )
+    };
+    let _ = extra;
+    let fill_attr = fill
+        .as_ref()
+        .map(|c| format!("fill=\"{}\"", c.0))
+        .unwrap_or_else(|| "fill=\"none\"".into());
+    let stroke_attr = stroke
+        .as_ref()
+        .map(|c| format!("stroke=\"{}\" stroke-width=\"{}\"", c.0, num(width)))
+        .unwrap_or_default();
+    s.push_str(&format!("<{tag} {geo} {fill_attr} {stroke_attr}/>\n"));
+}
+
+// ── convenience constructors ──────────────────────────────────────────────
+
+/// Parse `x,y` coordinate pair.
+pub fn point(s: &str) -> Result<Point, DrawError> {
+    let (x, y) = s
+        .split_once(',')
+        .ok_or_else(|| DrawError::BadGeometry(format!("want x,y got {s}")))?;
+    Ok(Point {
+        x: x.trim()
+            .parse()
+            .map_err(|_| DrawError::BadGeometry(format!("bad x: {s}")))?,
+        y: y.trim()
+            .parse()
+            .map_err(|_| DrawError::BadGeometry(format!("bad y: {s}")))?,
+    })
+}
+
+/// Parse `x,y,w,h` rect spec.
+pub fn rect(s: &str) -> Result<Rect, DrawError> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 4 {
+        return Err(DrawError::BadGeometry(format!("want x,y,w,h got {s}")));
+    }
+    let r = Rect {
+        x: parts[0]
+            .trim()
+            .parse()
+            .map_err(|_| DrawError::BadGeometry(format!("bad x: {s}")))?,
+        y: parts[1]
+            .trim()
+            .parse()
+            .map_err(|_| DrawError::BadGeometry(format!("bad y: {s}")))?,
+        w: parts[2]
+            .trim()
+            .parse()
+            .map_err(|_| DrawError::BadGeometry(format!("bad w: {s}")))?,
+        h: parts[3]
+            .trim()
+            .parse()
+            .map_err(|_| DrawError::BadGeometry(format!("bad h: {s}")))?,
+    };
+    r.check()?;
+    Ok(r)
+}
+
+/// Convenience: stroke object from point list string "x1,y1 x2,y2 ...".
+pub fn stroke(points_spec: &str, color: &str, width: f64) -> Result<Object, DrawError> {
+    let pts: Result<Vec<Point>, DrawError> = points_spec.split_whitespace().map(point).collect();
+    let points = pts?;
+    if points.len() < 2 {
+        return Err(DrawError::BadGeometry("stroke needs ≥2 points".into()));
+    }
+    if !(width.is_finite() && width > 0.0) {
+        return Err(DrawError::BadGeometry("stroke width must be > 0".into()));
+    }
+    Ok(Object::Stroke {
+        points,
+        color: Color::parse(color)?,
+        width,
+    })
+}
+
+/// Convenience: line object.
+pub fn line(from: &str, to: &str, color: &str, width: f64) -> Result<Object, DrawError> {
+    if !(width.is_finite() && width > 0.0) {
+        return Err(DrawError::BadGeometry("line width must be > 0".into()));
+    }
+    Ok(Object::Line {
+        from: point(from)?,
+        to: point(to)?,
+        color: Color::parse(color)?,
+        width,
+    })
+}
+
+/// Convenience: rect/ellipse object.
+pub fn shape(
+    kind: &str,
+    rect_spec: &str,
+    fill: Option<&str>,
+    stroke_c: Option<&str>,
+    width: f64,
+) -> Result<Object, DrawError> {
+    let r = rect(rect_spec)?;
+    let fill = fill.map(Color::parse).transpose()?;
+    let stroke_c = stroke_c.map(Color::parse).transpose()?;
+    if fill.is_none() && stroke_c.is_none() {
+        return Err(DrawError::BadGeometry("shape needs fill or stroke".into()));
+    }
+    match kind {
+        "rect" => Ok(Object::Rect {
+            rect: r,
+            fill,
+            stroke: stroke_c,
+            width,
+        }),
+        "ellipse" => Ok(Object::Ellipse {
+            rect: r,
+            fill,
+            stroke: stroke_c,
+            width,
+        }),
+        _ => Err(DrawError::BadGeometry(format!("unknown shape: {kind}"))),
+    }
+}
+
+/// Convenience: text object.
+pub fn text(at: &str, content: &str, size: f64, color: &str) -> Result<Object, DrawError> {
+    if !(size.is_finite() && size > 0.0) {
+        return Err(DrawError::BadGeometry("font size must be > 0".into()));
+    }
+    Ok(Object::Text {
+        at: point(at)?,
+        content: content.to_string(),
+        size,
+        color: Color::parse(color)?,
+    })
+}
+
+// ── .sdwg serialization ────────────────────────────────────────────────────
+//
+// Line-based text format (no serde dep):
+//   SDWG1
+//   canvas <w> <h>
+//   layer <name> visible=<0|1> opacity=<f> active=<0|1>
+//   obj <type> <field>=<value> ...
+// Strings are double-quoted with \" and \\ escapes.
+
+fn q(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Quote-aware tokenizer: splits on whitespace but keeps "..." (with \"
+/// escapes) as single tokens, preserving the quotes for unq().
+fn tokenize(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_quote => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            '"' => {
+                in_quote = !in_quote;
+                cur.push(c);
+            }
+            c if c.is_whitespace() && !in_quote => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn unq(s: &str) -> Result<String, DrawError> {
+    let t = s.trim();
+    if !t.starts_with('"') || !t.ends_with('"') || t.len() < 2 {
+        return Err(DrawError::BadGeometry(format!("bad quoted string: {t}")));
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// Serialize canvas to .sdwg text.
+pub fn to_sdwg(c: &Canvas) -> String {
+    let mut s = String::with_capacity(2048);
+    s.push_str("SDWG1\n");
+    s.push_str(&format!("canvas {} {}\n", c.width, c.height));
+    for (i, l) in c.layers.iter().enumerate() {
+        s.push_str(&format!(
+            "layer {} visible={} opacity={} active={}\n",
+            q(&l.name),
+            if l.visible { 1 } else { 0 },
+            l.opacity,
+            if i == c.active { 1 } else { 0 }
+        ));
+        for o in &l.objects {
+            s.push_str("obj ");
+            match o {
+                Object::Stroke {
+                    points,
+                    color,
+                    width,
+                } => {
+                    let pts: Vec<String> =
+                        points.iter().map(|p| format!("{},{}", p.x, p.y)).collect();
+                    s.push_str(&format!(
+                        "stroke points={} color={} width={}\n",
+                        q(&pts.join(" ")),
+                        color.0,
+                        width
+                    ));
+                }
+                Object::Line {
+                    from,
+                    to,
+                    color,
+                    width,
+                } => {
+                    s.push_str(&format!(
+                        "line from={},{} to={},{} color={} width={}\n",
+                        from.x, from.y, to.x, to.y, color.0, width
+                    ));
+                }
+                Object::Rect {
+                    rect,
+                    fill,
+                    stroke,
+                    width,
+                } => {
+                    s.push_str(&format!(
+                        "rect x={} y={} w={} h={} fill={} stroke={} width={}\n",
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        opt_color(fill),
+                        opt_color(stroke),
+                        width
+                    ));
+                }
+                Object::Ellipse {
+                    rect,
+                    fill,
+                    stroke,
+                    width,
+                } => {
+                    s.push_str(&format!(
+                        "ellipse x={} y={} w={} h={} fill={} stroke={} width={}\n",
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        opt_color(fill),
+                        opt_color(stroke),
+                        width
+                    ));
+                }
+                Object::Text {
+                    at,
+                    content,
+                    size,
+                    color,
+                } => {
+                    s.push_str(&format!(
+                        "text at={},{} content={} size={} color={}\n",
+                        at.x,
+                        at.y,
+                        q(content),
+                        size,
+                        color.0
+                    ));
+                }
+            }
+        }
+    }
+    s.push_str("end\n");
+    s
+}
+
+fn opt_color(c: &Option<Color>) -> String {
+    c.as_ref()
+        .map(|c| c.0.clone())
+        .unwrap_or_else(|| "none".into())
+}
+
+fn parse_color_field(v: &str) -> Result<Option<Color>, DrawError> {
+    if v == "none" {
+        Ok(None)
+    } else {
+        Color::parse(v).map(Some)
+    }
+}
+
+/// Load a .sdwg document.
+pub fn from_sdwg(text: &str) -> Result<Canvas, DrawError> {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some("SDWG1") => {}
+        _ => return Err(DrawError::BadGeometry("not an SDWG1 document".into())),
+    }
+    let mut canvas: Option<Canvas> = None;
+    let mut cur_layer: Option<usize> = None;
+    let mut seen_layer = false;
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() || line == "end" {
+            continue;
+        }
+        let toks = tokenize(line);
+        let mut it = toks.iter();
+        match it.next().map(|s| s.as_str()) {
+            Some("canvas") => {
+                let w: u32 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| DrawError::BadGeometry("bad canvas width".into()))?;
+                let h: u32 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| DrawError::BadGeometry("bad canvas height".into()))?;
+                canvas = Some(Canvas::new(w, h)?);
+            }
+            Some("layer") => {
+                let c = canvas.as_mut().ok_or(DrawError::EmptyCanvas)?;
+                // Canvas::new seeds a "Background" layer — replace it with the
+                // document's own layer list on first layer line.
+                if !seen_layer {
+                    c.layers.clear();
+                    seen_layer = true;
+                }
+                let name_tok = it
+                    .next()
+                    .ok_or(DrawError::BadGeometry("layer missing name".into()))?;
+                let name = unq(name_tok)?;
+                let mut visible = true;
+                let mut opacity = 1.0;
+                let mut active = false;
+                for kv in it {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        match k {
+                            "visible" => visible = v == "1",
+                            "opacity" => opacity = v.parse().unwrap_or(1.0),
+                            "active" => active = v == "1",
+                            _ => {}
                         }
                     }
-                    return Err(e);
                 }
-                done += 1;
+                c.layers.push(Layer {
+                    name,
+                    visible,
+                    opacity,
+                    objects: Vec::new(),
+                });
+                if active {
+                    c.active = c.layers.len() - 1;
+                }
+                cur_layer = Some(c.layers.len() - 1);
             }
+            Some("obj") => {
+                let c = canvas.as_mut().ok_or(DrawError::EmptyCanvas)?;
+                let li = cur_layer.ok_or(DrawError::BadGeometry("obj before layer".into()))?;
+                let obj = parse_obj(line)?;
+                c.layers
+                    .get_mut(li)
+                    .ok_or(DrawError::NoLayer(li))?
+                    .objects
+                    .push(obj);
+            }
+            _ => {}
         }
-        Ok(())
     }
+    canvas.ok_or(DrawError::BadGeometry("empty SDWG document".into()))
+}
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
+fn kv<'a>(fields: &'a [(String, String)], key: &str) -> Result<&'a str, DrawError> {
+    fields
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| DrawError::BadGeometry(format!("obj missing {key}")))
+}
+
+fn f64f(v: &str) -> Result<f64, DrawError> {
+    v.parse()
+        .map_err(|_| DrawError::BadGeometry(format!("bad number: {v}")))
+}
+
+fn parse_obj(line: &str) -> Result<Object, DrawError> {
+    // line: "obj <type> k=v k=v ..." — type is a bare token, fields have =
+    let rest = line.strip_prefix("obj ").unwrap_or(line);
+    let toks = tokenize(rest);
+    let mut it = toks.iter();
+    let ty = it
+        .next()
+        .ok_or(DrawError::BadGeometry("obj missing type".into()))?;
+    let fields: Vec<(String, String)> = it
+        .filter_map(|kv| {
+            kv.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
+        .collect();
+    let col = |k: &str| -> Result<Color, DrawError> { Color::parse(kv(&fields, k)?) };
+    let width = |k: &str| f64f(kv(&fields, k)?);
+    match ty.as_str() {
+        "stroke" => {
+            let pts_tok = unq(kv(&fields, "points")?)?;
+            let points: Result<Vec<Point>, DrawError> =
+                pts_tok.split_whitespace().map(point).collect();
+            Ok(Object::Stroke {
+                points: points?,
+                color: col("color")?,
+                width: width("width")?,
+            })
+        }
+        "line" => {
+            let from = kv(&fields, "from")?;
+            let to = kv(&fields, "to")?;
+            let (fx, fy) = from
+                .split_once(',')
+                .ok_or(DrawError::BadGeometry("bad from".into()))?;
+            let (tx, ty2) = to
+                .split_once(',')
+                .ok_or(DrawError::BadGeometry("bad to".into()))?;
+            Ok(Object::Line {
+                from: Point {
+                    x: fx
+                        .parse()
+                        .map_err(|_| DrawError::BadGeometry("bad fx".into()))?,
+                    y: fy
+                        .parse()
+                        .map_err(|_| DrawError::BadGeometry("bad fy".into()))?,
+                },
+                to: Point {
+                    x: tx
+                        .parse()
+                        .map_err(|_| DrawError::BadGeometry("bad tx".into()))?,
+                    y: ty2
+                        .parse()
+                        .map_err(|_| DrawError::BadGeometry("bad ty".into()))?,
+                },
+                color: col("color")?,
+                width: width("width")?,
+            })
+        }
+        "rect" | "ellipse" => {
+            let r = Rect {
+                x: f64f(kv(&fields, "x")?)?,
+                y: f64f(kv(&fields, "y")?)?,
+                w: f64f(kv(&fields, "w")?)?,
+                h: f64f(kv(&fields, "h")?)?,
+            };
+            r.check()?;
+            let fill = parse_color_field(kv(&fields, "fill")?)?;
+            let stroke = parse_color_field(kv(&fields, "stroke")?)?;
+            let w = width("width")?;
+            if ty == "rect" {
+                Ok(Object::Rect {
+                    rect: r,
+                    fill,
+                    stroke,
+                    width: w,
+                })
+            } else {
+                Ok(Object::Ellipse {
+                    rect: r,
+                    fill,
+                    stroke,
+                    width: w,
+                })
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        "text" => {
+            let at = kv(&fields, "at")?;
+            let (ax, ay) = at
+                .split_once(',')
+                .ok_or(DrawError::BadGeometry("bad at".into()))?;
+            Ok(Object::Text {
+                at: Point {
+                    x: ax
+                        .parse()
+                        .map_err(|_| DrawError::BadGeometry("bad ax".into()))?,
+                    y: ay
+                        .parse()
+                        .map_err(|_| DrawError::BadGeometry("bad ay".into()))?,
+                },
+                content: unq(kv(&fields, "content")?)?,
+                size: f64f(kv(&fields, "size")?)?,
+                color: col("color")?,
+            })
         }
+        other => Err(DrawError::BadGeometry(format!("unknown obj type: {other}"))),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Save canvas to .sdwg file.
+pub fn save_sdwg(c: &Canvas, path: &Path) -> Result<(), DrawError> {
+    fs::write(path, to_sdwg(c)).map_err(|e| DrawError::Io(format!("{}: {e}", path.display())))
+}
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
-    }
+/// Load canvas from .sdwg file.
+pub fn load_sdwg(path: &Path) -> Result<Canvas, DrawError> {
+    let text =
+        fs::read_to_string(path).map_err(|e| DrawError::Io(format!("{}: {e}", path.display())))?;
+    from_sdwg(&text)
 }

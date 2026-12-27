@@ -1,18 +1,22 @@
 [package]
-name = "drawing"
+name = "sigmaos_drawing"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
-description = "SigmaOS component: drawing"
-repository = "https://github.com/AaryanSinghChauhan09/drawing"
+description = "Pinta-style drawing canvas for SigmaOS"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-drawing"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
 categories = ["os"]
 publish = false
 
+[[bin]]
+name = "sigmaos-drawing"
+path = "src/main.rs"
+
 [lib]
-name = "drawing_lib"
+name = "sigmaos_drawing_lib"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
