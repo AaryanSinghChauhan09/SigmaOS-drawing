@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: Pinta-style drawing canvas for SigmaOS
- Pinta-style drawing canvas for SigmaOS
+ SigmaOS component: Pinta-style drawing canvas for SigmaOS
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
