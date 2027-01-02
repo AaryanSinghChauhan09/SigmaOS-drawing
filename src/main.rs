@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! SigmaOS-drawing — CLI entry point.
 //!
 //! A .sdwg document is the working file; most commands load → mutate → save.
